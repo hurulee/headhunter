@@ -21,6 +21,12 @@ KNOWLEDGE_DIR = os.path.join(os.path.dirname(__file__), "knowledge")
 CONTEXT_WINDOW = int(os.environ.get("CONTEXT_WINDOW", "8192"))
 SUMMARY_TRIGGER_TOKENS = int(os.environ.get("SUMMARY_TRIGGER_TOKENS", str(CONTEXT_WINDOW // 2)))
 SUMMARY_KEEP_MESSAGES = int(os.environ.get("SUMMARY_KEEP_MESSAGES", "6"))
+# Caps how many tokens of older history are fed into each summary call (the
+# summarizer reads at most this many, trimmed to the most recent messages). This
+# bounds the cost of the summary call itself; it does NOT cap the summary's output
+# length -- that is governed by the summary prompt. Defaults to the middleware's
+# own default of 4000.
+SUMMARY_TRIM_TOKENS = int(os.environ.get("SUMMARY_TRIM_TOKENS", "4000"))
 
 
 def create_llm():

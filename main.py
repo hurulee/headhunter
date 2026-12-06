@@ -2,6 +2,8 @@ import os
 import sys
 from datetime import datetime
 
+from langchain_core.messages.utils import count_tokens_approximately
+
 from config import create_llm, LM_STUDIO_BASE, KNOWLEDGE_DIR, LLM_PROVIDER, LLM_MODEL, CONTEXT_WINDOW
 from agents.discovery import create_discovery_agent
 from agents.research import create_research_agent
@@ -40,10 +42,10 @@ def _is_summary(message):
     return getattr(message, "additional_kwargs", {}).get("lc_source") == "summarization"
 
 
-def _summary_text(messages):
+def _summary_message(messages):
     for m in messages:
         if _is_summary(m):
-            return m.content
+            return m
     return None
 
 
@@ -88,7 +90,9 @@ orchestrator = Orchestrator(llm, {
 if __name__ == "__main__":
     log_fh = None
     if DEBUG_LOG_FILE:
-        log_fh = open(DEBUG_LOG_FILE, "a", encoding="utf-8")
+        # "w" truncates on open, so each launch starts a fresh log (rather than
+        # appending every session to one ever-growing file).
+        log_fh = open(DEBUG_LOG_FILE, "w", encoding="utf-8")
         sys.stdout = _Tee(sys.__stdout__, log_fh)
         print(f"\n===== session started {datetime.now():%Y-%m-%d %H:%M:%S} =====")
 
@@ -96,6 +100,14 @@ if __name__ == "__main__":
     print("-" * 40)
 
     prev_summary = None
+    # Token ledgers for the debug block. `seen_tokens` records every non-summary
+    # message we've ever observed (keyed by id) so we can reconstruct how large the
+    # prompt WOULD be if summarization had never discarded anything -- the
+    # counterfactual "without summarization" spend.
+    seen_tokens = {}
+    cumulative_with = 0      # real prompt tokens actually billed across the session
+    cumulative_without = 0   # estimated prompt tokens had summarization never run
+    prev_stripped = 0        # tokens summarization had removed as of the previous turn
     while True:
         user_input = input("\nYou: ")
         # The terminal echoes typed input, but that echo doesn't pass through
@@ -107,27 +119,70 @@ if __name__ == "__main__":
             break
 
         config = {"configurable": {"thread_id": "main"}}
-        response = orchestrator.invoke(user_input, config)
+        response = orchestrator.invoke(user_input, config, collect_history=DEBUG_MESSAGES)
 
         if DEBUG_MESSAGES:
-            # SummarizationMiddleware fires when a summary message appears, or
-            # when an existing summary is rewritten (it re-summarizes as the
-            # conversation keeps growing). The message count does NOT reliably
-            # drop, because `keep` retains recent messages and new ones are added
-            # the same turn -- so detect the summary message itself instead.
-            summary = _summary_text(response["messages"])
-            if summary and summary != prev_summary:
-                print("\n*** SummarizationMiddleware fired: older turns condensed "
-                      "into a summary message (marked <SUMMARY> below) ***")
-            prev_summary = summary
+            msgs = response["messages"]
 
-            prompt_tokens = _last_prompt_tokens(response["messages"])
+            # Remember every non-summary message's size so we can reconstruct the
+            # full, un-summarized history. Use the orchestrator's `_all_messages`
+            # (every message that existed at any point this turn) rather than only
+            # the final thread, so messages summarized away within a single invoke
+            # -- e.g. a large tool result -- still count. Approximate counts are
+            # fine; they only need to be consistent between the two sides.
+            history = response.get("_all_messages", msgs)
+            for m in history:
+                if _is_summary(m):
+                    continue
+                key = m.id or f"{type(m).__name__}:{hash(str(m.content))}"
+                seen_tokens.setdefault(key, count_tokens_approximately([m]))
+
+            live_tokens = count_tokens_approximately(msgs)       # current (summarized) thread
+            would_be_tokens = sum(seen_tokens.values())          # full, un-summarized thread
+            stripped = max(0, would_be_tokens - live_tokens)     # tokens summarization has removed
+
+            # Real prompt the model processed this turn (post-summarization) = actual spend.
+            # Without summarization the stripped tokens would still be re-sent on top of it.
+            prompt_tokens = _last_prompt_tokens(msgs)
+            actual = prompt_tokens if prompt_tokens is not None else live_tokens
+            cumulative_with += actual
+            cumulative_without += actual + stripped
+
+            # SummarizationMiddleware fires when a summary message appears, or when an
+            # existing summary is rewritten (it re-summarizes as the conversation keeps
+            # growing). The message count does NOT reliably drop, because `keep` retains
+            # recent messages and new ones are added the same turn -- so detect the
+            # summary message itself instead.
+            summary_msg = _summary_message(msgs)
+            summary = summary_msg.content if summary_msg else None
+            if summary and summary != prev_summary:
+                summary_tokens = count_tokens_approximately([summary_msg])
+                net_saved = stripped - prev_stripped             # this fire's net reduction
+                condensed = net_saved + summary_tokens           # older tokens folded in
+                print("\n*** SummarizationMiddleware fired: older turns condensed "
+                      "into a summary message ***")
+                print(f"    condensed ~{condensed} tokens of history into a "
+                      f"{summary_tokens}-token summary (live context -{net_saved} tokens)")
+                # Print the full summary (not the 90-char preview dump_messages
+                # shows) so sections like COMPLETED ACTIONS are visible for review.
+                print("    --- summary content ---")
+                print(summary)
+                print("    --- end summary content ---")
+            prev_summary = summary
+            prev_stripped = stripped
+
             if prompt_tokens is not None:
                 pct = 100 * prompt_tokens / CONTEXT_WINDOW
                 print(f"[context: {prompt_tokens} / {CONTEXT_WINDOW} prompt tokens "
                       f"({pct:.1f}% of window)]")
 
-            dump_messages(response["messages"])
+            saved_total = cumulative_without - cumulative_with
+            pct_saved = 100 * saved_total / cumulative_without if cumulative_without else 0
+            print(f"[cumulative prompt tokens -- with summarization: {cumulative_with} | "
+                  f"without (est.): {cumulative_without} | saved: {saved_total} "
+                  f"({pct_saved:.1f}%)]")
+
+            dump_messages(msgs)
 
         final_message = ""
         for msg in reversed(response["messages"]):
